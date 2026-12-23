@@ -241,7 +241,10 @@ export function decideBotAction(state: EngineState, seatNo: number): Decision {
         ? { type: "allin", amount: stackMax }
         : { type: "call", amount: seat.bet + toCall };
     }
-    return seat.stack > 0 ? { type: "bet", amount: stackMax } : { type: "fold" };
+    // Once a bet is on the table (for example the big blind's option), putting chips in is a raise
+    // or an all-in, never a bet: the engine refuses "bet" then.
+    if (seat.stack <= 0) return { type: "fold" };
+    return state.currentBet > 0 ? { type: "allin", amount: stackMax } : { type: "bet", amount: stackMax };
   }
 
   // Nobody has bet yet: bet with a good hand, or bluff by personality.
