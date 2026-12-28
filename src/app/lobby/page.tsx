@@ -144,6 +144,11 @@ export default function LobbyPage() {
               Log out
             </button>
           ) : null}
+          {data.me ? (
+            <a href="/account/delete" className="btn btn-ghost !py-2 !text-xs">
+              Delete account
+            </a>
+          ) : null}
         </div>
       </div>
 
