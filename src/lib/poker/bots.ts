@@ -33,8 +33,13 @@ type Persona = {
   thinkMs: number;
   /** hand strength (0–1) needed to bet when nobody has bet */
   openMin: number;
-  /** chance to bet with any hand (bluff) */
+  /** chance to bet with any hand (bluff), before the flop */
   openBluff: number;
+  /**
+   * After the flop, checked to and holding nothing: chance to bluff-bet on the
+   * flop, turn and river. Divided by opponents^1.6, so bluffs are rare multiway.
+   */
+  bluffs: [number, number, number];
   /** strength needed to call a bet */
   callMin: number;
   /** strength needed to raise a bet */
@@ -56,6 +61,7 @@ const PERSONAS: Record<BotStyle, Persona> = {
     thinkMs: 1000,
     openMin: 0.7,
     openBluff: 0.02,
+    bluffs: [0.012, 0.008, 0.015],
     callMin: 0.62,
     raiseMin: 0.84,
     bluffRaise: 0.02,
@@ -69,6 +75,7 @@ const PERSONAS: Record<BotStyle, Persona> = {
     thinkMs: 600,
     openMin: 0.9,
     openBluff: 0,
+    bluffs: [0.005, 0.005, 0.01],
     callMin: 0.12,
     raiseMin: 0.93,
     bluffRaise: 0,
@@ -82,6 +89,7 @@ const PERSONAS: Record<BotStyle, Persona> = {
     thinkMs: 300,
     openMin: 0,
     openBluff: 0.7,
+    bluffs: [0.7, 0.7, 0.7],
     callMin: 0.05,
     raiseMin: 0.4,
     bluffRaise: 0.5,
@@ -95,6 +103,7 @@ const PERSONAS: Record<BotStyle, Persona> = {
     thinkMs: 450,
     openMin: 0.4,
     openBluff: 0.2,
+    bluffs: [0.3, 0.34, 0.4],
     callMin: 0.3,
     raiseMin: 0.6,
     bluffRaise: 0.25,
@@ -108,6 +117,7 @@ const PERSONAS: Record<BotStyle, Persona> = {
     thinkMs: 750,
     openMin: 0.8,
     openBluff: 0,
+    bluffs: [0.03, 0.04, 0.07],
     callMin: 0.36,
     raiseMin: 0.97,
     bluffRaise: 0,
@@ -249,8 +259,13 @@ export function decideBotAction(state: EngineState, seatNo: number): Decision {
 
   // Nobody has bet yet: bet with a good hand, or bluff by personality.
   if (toCall === 0) {
+    // After the flop a bluff is rarer on later streets and multiway (see `bluffs`).
+    const street = state.board.length === 0 ? -1 : state.board.length === 3 ? 0 : state.board.length === 4 ? 1 : 2;
+    const opponents = Math.max(1, state.seats.filter((s) => !s.folded && s.hole.length > 0).length - 1);
+    const bluffChance =
+      street < 0 ? persona.openBluff : Math.min(0.95, persona.bluffs[street]!) / Math.pow(opponents, 1.6);
     const wantsBet =
-      (strength >= persona.openMin && roll() < 0.8) || roll() < persona.openBluff;
+      (strength >= persona.openMin && roll() < 0.8) || roll() < bluffChance;
     if (wantsBet && seat.stack > state.bb) {
       // preflop: raise the big blind to about 2.5–3.5 BB; postflop: 40–75% pot
       const base =
