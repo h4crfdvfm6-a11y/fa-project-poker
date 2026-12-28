@@ -260,10 +260,12 @@ export function decideBotAction(state: EngineState, seatNo: number): Decision {
   // Nobody has bet yet: bet with a good hand, or bluff by personality.
   if (toCall === 0) {
     // After the flop a bluff is rarer on later streets and multiway (see `bluffs`).
-    const street = state.board.length === 0 ? -1 : state.board.length === 3 ? 0 : state.board.length === 4 ? 1 : 2;
     const opponents = Math.max(1, state.seats.filter((s) => !s.folded && s.hole.length > 0).length - 1);
-    const bluffChance =
-      street < 0 ? persona.openBluff : Math.min(0.95, persona.bluffs[street]!) / Math.pow(opponents, 1.6);
+    let bluffChance = persona.openBluff;
+    if (state.board.length > 0) {
+      const streetIndex = state.board.length === 3 ? 0 : state.board.length === 4 ? 1 : 2;
+      bluffChance = Math.min(0.95, persona.bluffs[streetIndex]!) / Math.pow(opponents, 1.6);
+    }
     const wantsBet =
       (strength >= persona.openMin && roll() < 0.8) || roll() < bluffChance;
     if (wantsBet && seat.stack > state.bb) {
