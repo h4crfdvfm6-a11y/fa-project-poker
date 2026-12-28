@@ -1,5 +1,12 @@
-import { verifyPassword } from "./accounts";
+import { randomBytes, scrypt as scryptCb, timingSafeEqual } from "node:crypto";
+import { promisify } from "node:util";
 import { sql, withTransaction } from "./db";
+
+const scryptAsync = promisify(scryptCb) as (
+  password: string,
+  salt: Buffer,
+  keylen: number,
+) => Promise<Buffer>;
 
 export class AccountDeleteError extends Error {
   constructor(
@@ -8,6 +15,15 @@ export class AccountDeleteError extends Error {
   ) {
     super(message);
   }
+}
+
+/** Same format as the sign-in check in accounts.ts: scheme, salt and key, joined by $. */
+async function passwordMatches(password: string, stored: string): Promise<boolean> {
+  const [scheme, saltHex, keyHex] = stored.split("$");
+  if (scheme !== "scrypt" || !saltHex || !keyHex) return false;
+  const expected = Buffer.from(keyHex, "hex");
+  const actual = await scryptAsync(password, Buffer.from(saltHex, "hex"), expected.length);
+  return actual.length === expected.length && timingSafeEqual(actual, expected);
 }
 
 /**
@@ -24,7 +40,7 @@ export async function deleteAccount(accountId: string, password: string): Promis
   }>("select id, member_id, is_admin, password_hash from accounts where id = $1", [accountId]);
   if (!account) throw new AccountDeleteError("Account not found", 404);
   if (account.is_admin) throw new AccountDeleteError("Admin accounts cannot be deleted here", 403);
-  if (!(await verifyPassword(password, account.password_hash))) {
+  if (!(await passwordMatches(password, account.password_hash))) {
     throw new AccountDeleteError("That password is not right", 401);
   }
 
