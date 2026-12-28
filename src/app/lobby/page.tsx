@@ -5,6 +5,7 @@ import { BrandMark } from "../brand-mark";
 import { LobbyWater } from "../lobby-water";
 import { LobbyTournaments, type LobbyTournament } from "./lobby-tournaments";
 import { JackpotBanner } from "./jackpot-banner";
+import { FreeChipsCard } from "./free-chips-card";
 import { FormEvent, useCallback, useEffect, useState } from "react";
 import { GAME_TYPES, gameTypeLabel, isGameType } from "@/lib/poker/variants";
 
@@ -214,6 +215,8 @@ export default function LobbyPage() {
           </Link>
         </div>
       )}
+
+      {data.me ? <FreeChipsCard onClaimed={load} /> : null}
 
       <LobbyTournaments
         tournaments={data.tournaments ?? []}
