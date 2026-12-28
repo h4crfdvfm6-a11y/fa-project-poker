@@ -426,146 +426,142 @@ async function syncStacksFromState(
   });
 }
 
-async function claimHandEconomy(
-  tableId: string,
-  handNo: number,
-): Promise<boolean> {
-  await ensureRuntime(tableId);
-  const claimed = await sql(
-    `update table_runtime r
-     set economy_hand_no = $2
-     from cash_tables t
-     where r.table_id = $1
-       and t.id = r.table_id
-       and t.status = 'open'
-       and r.hand_no = $2
-       and r.economy_hand_no <> $2
-     returning r.table_id`,
-    [tableId, handNo],
-  );
-  return claimed.length > 0;
-}
-
 async function applyHandEconomy(tableId: string, state: EngineState) {
   if (!state.result) return;
-  // Only one poller may settle rake/BBJP for a given hand.
-  if (!(await claimHandEconomy(tableId, state.handNo))) return;
-  const rake = state.result.rake || 0;
-  const bbjpFee = state.result.bbjpFee || 0;
-  if (rake > 0) {
-    await sql(
-      `update club_rake set total_rake = total_rake + $1, updated_at = now() where club_id = $2`,
-      [rake, DEFAULT_CLUB_ID],
+  const result = state.result;
+  await ensureRuntime(tableId);
+  // One transaction for the whole hand: the claim, rake, jackpot fee, jackpot payout and the saved hand
+  // commit together or not at all. A failure part-way rolls everything back, so nothing is paid twice
+  // and nothing is lost, and the next poll can settle the hand again.
+  const settled = await withTransaction(async (q) => {
+    const claimed = await q(
+      `update table_runtime r
+       set economy_hand_no = $2
+       from cash_tables t
+       where r.table_id = $1
+         and t.id = r.table_id
+         and t.status = 'open'
+         and r.hand_no = $2
+         and r.economy_hand_no <> $2
+       returning r.table_id`,
+      [tableId, state.handNo],
     );
-  }
-  if (bbjpFee > 0) {
-    // Collect into the jackpot only while the pool is below the ceiling.
-    const collected = await sql(
-      `update bbjp_settings
-       set balance = balance + $1, updated_at = now()
-       where club_id = $2 and balance < $3
-       returning balance`,
-      [bbjpFee, DEFAULT_CLUB_ID, BBJP_POOL_CEILING],
-    );
-    if (collected.length) {
-      const hand = await bumpBbjpCollections(bbjpFee);
-      await sql(
-        `update bbjp_settings set trigger_hand = $2, updated_at = now() where club_id = $1`,
-        [DEFAULT_CLUB_ID, hand],
+    if (!claimed.length) return false;
+
+    const rake = result.rake || 0;
+    if (rake > 0) {
+      await q(
+        `update club_rake set total_rake = total_rake + $1, updated_at = now() where club_id = $2`,
+        [rake, DEFAULT_CLUB_ID],
       );
-    } else {
-      // Pool is at the ceiling: this fee goes back to the players dealt into the hand.
-      const recipients = state.dealtIn
-        .map((seat) => state.seats.find((s) => s.seat === seat))
-        .filter(Boolean) as typeof state.seats;
-      if (recipients.length) {
-        const each = Math.floor((bbjpFee / recipients.length) * 100) / 100;
-        let given = 0;
-        recipients.forEach((p, i) => {
-          const amt =
-            i === recipients.length - 1
-              ? Math.round((bbjpFee - given) * 100) / 100
-              : each;
-          given += amt;
-          p.stack += amt;
-        });
-        state.log.push(`BBJP pool full: ${bbjpFee} returned to the table`);
-      }
     }
-  }
-  if (state.result.bbjpHit) {
-    const claimed = await sql<{ pool: string }>(
-      `with old as (
-         select club_id, balance as pool
-         from bbjp_settings
-         where club_id = $1 and enabled = true and balance > 0
-       )
-       update bbjp_settings b
-       set balance = 0, updated_at = now()
-       from old
-       where b.club_id = old.club_id and b.balance = old.pool
-       returning old.pool`,
+
+    // Lock the jackpot row, so fees and payouts from other tables are applied one at a time.
+    await q(
+      `select balance from bbjp_settings where club_id = $1 for update`,
       [DEFAULT_CLUB_ID],
     );
-    const pool = num(claimed[0]?.pool ?? 0);
-    if (pool > 0) {
-      const hit = state.result.bbjpHit;
-      const loser = state.seats.find((s) => s.seat === hit.loserSeat)!;
-      const winner = state.seats.find((s) => s.seat === hit.winnerSeat)!;
-      // The losing hand picks the fixed amount (royal flush, straight flush,
-      // four of a kind, full house); it is capped at the pool. Anything not
-      // paid goes back into the jackpot.
-      const tier = bbjpTierOf(bestHand(loser.hole, state.board, state.gameType).score);
-      const paid = bbjpPaidAmount(pool, tier);
-      const leftover = Math.round((pool - paid) * 100) / 100;
-      if (leftover > 0) {
-        await sql(
-          `update bbjp_settings set balance = balance + $1, updated_at = now() where club_id = $2`,
-          [leftover, DEFAULT_CLUB_ID],
+    const bbjpFee = result.bbjpFee || 0;
+    if (bbjpFee > 0) {
+      // Collect into the jackpot only while the pool is below the ceiling.
+      const collected = await q(
+        `update bbjp_settings
+         set balance = balance + $1, updated_at = now()
+         where club_id = $2 and balance < $3
+         returning balance`,
+        [bbjpFee, DEFAULT_CLUB_ID, BBJP_POOL_CEILING],
+      );
+      if (collected.length) {
+        const hand = await bumpBbjpCollections(bbjpFee, DEFAULT_CLUB_ID, q);
+        await q(
+          `update bbjp_settings set trigger_hand = $2, updated_at = now() where club_id = $1`,
+          [DEFAULT_CLUB_ID, hand],
         );
-      }
-      if (paid > 0) {
-        const loserPay = Math.floor(paid * hit.loserShare * 100) / 100;
-        const winnerPay = Math.floor(paid * hit.winnerShare * 100) / 100;
-        const othersPool = Math.max(0, Math.round((paid - loserPay - winnerPay) * 100) / 100);
-        loser.stack += loserPay;
-        winner.stack += winnerPay;
-        const others = hit.others
+      } else {
+        // Pool is at the ceiling: this fee goes back to the players dealt into the hand.
+        const recipients = state.dealtIn
           .map((seat) => state.seats.find((s) => s.seat === seat))
-          .filter(Boolean);
-        if (others.length) {
-          const each = Math.floor((othersPool / others.length) * 100) / 100;
-          let paidOthers = 0;
-          others.forEach((o, i) => {
+          .filter(Boolean) as typeof state.seats;
+        if (recipients.length) {
+          const each = Math.floor((bbjpFee / recipients.length) * 100) / 100;
+          let given = 0;
+          recipients.forEach((p, i) => {
             const amt =
-              i === others.length - 1
-                ? Math.round((othersPool - paidOthers) * 100) / 100
+              i === recipients.length - 1
+                ? Math.round((bbjpFee - given) * 100) / 100
                 : each;
-            paidOthers += amt;
-            o!.stack += amt;
+            given += amt;
+            p.stack += amt;
           });
+          state.log.push(`BBJP pool full: ${bbjpFee} returned to the table`);
         }
-        // Award starts a new jackpot collections cycle (ladder → AAAKK).
-        await resetBbjpCollectionsCycle();
-        state.log.push(
-          `BBJP ${tier ?? ""} paid ${loserPay} to ${loser.name}, ${winnerPay} to ${winner.name} · ladder reset`,
-        );
       }
     }
-  }
-  // Persist BBJP awards for this hand only — never clobber a newer deal.
-  await sql(
-    `update table_runtime r
-     set state_json = $2, updated_at = now()
-     from cash_tables t
-     where r.table_id = $1
-       and t.id = r.table_id
-       and t.status = 'open'
-       and r.hand_no = $3
-       and r.phase = 'showdown'`,
-    [tableId, JSON.stringify(state), state.handNo],
-  );
-  await syncStacksFromState(tableId, state);
+
+    if (result.bbjpHit) {
+      const [jackpot] = await q<{ balance: string; enabled: boolean }>(
+        `select balance, enabled from bbjp_settings where club_id = $1`,
+        [DEFAULT_CLUB_ID],
+      );
+      const pool = num(jackpot?.balance ?? 0);
+      if (jackpot?.enabled && pool > 0) {
+        const hit = result.bbjpHit;
+        const loser = state.seats.find((s) => s.seat === hit.loserSeat)!;
+        const winner = state.seats.find((s) => s.seat === hit.winnerSeat)!;
+        // The losing hand picks the fixed amount (royal flush, straight flush,
+        // four of a kind, full house); it is capped at the pool. Anything not
+        // paid stays in the jackpot.
+        const tier = bbjpTierOf(bestHand(loser.hole, state.board, state.gameType).score);
+        const paid = bbjpPaidAmount(pool, tier);
+        if (paid > 0) {
+          await q(
+            `update bbjp_settings set balance = balance - $1, updated_at = now() where club_id = $2`,
+            [paid, DEFAULT_CLUB_ID],
+          );
+          const loserPay = Math.floor(paid * hit.loserShare * 100) / 100;
+          const winnerPay = Math.floor(paid * hit.winnerShare * 100) / 100;
+          const othersPool = Math.max(0, Math.round((paid - loserPay - winnerPay) * 100) / 100);
+          loser.stack += loserPay;
+          winner.stack += winnerPay;
+          const others = hit.others
+            .map((seat) => state.seats.find((s) => s.seat === seat))
+            .filter(Boolean);
+          if (others.length) {
+            const each = Math.floor((othersPool / others.length) * 100) / 100;
+            let paidOthers = 0;
+            others.forEach((o, i) => {
+              const amt =
+                i === others.length - 1
+                  ? Math.round((othersPool - paidOthers) * 100) / 100
+                  : each;
+              paidOthers += amt;
+              o!.stack += amt;
+            });
+          }
+          // Award starts a new jackpot collections cycle (ladder → AAAKK).
+          await resetBbjpCollectionsCycle(DEFAULT_CLUB_ID, q);
+          state.log.push(
+            `BBJP ${tier ?? ""} paid ${loserPay} to ${loser.name}, ${winnerPay} to ${winner.name} · ladder reset`,
+          );
+        }
+      }
+    }
+
+    // Persist the settled hand only for this hand, never clobbering a newer deal.
+    await q(
+      `update table_runtime r
+       set state_json = $2, updated_at = now()
+       from cash_tables t
+       where r.table_id = $1
+         and t.id = r.table_id
+         and t.status = 'open'
+         and r.hand_no = $3
+         and r.phase = 'showdown'`,
+      [tableId, JSON.stringify(state), state.handNo],
+    );
+    return true;
+  });
+  if (settled) await syncStacksFromState(tableId, state);
 }
 
 function maskMemberId(

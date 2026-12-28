@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { minimumHandFromCollections } from "./bbjp-ladder";
-import { sql, withTransaction } from "./db";
+import { sql, withTransaction, type SqlFn } from "./db";
 import { id } from "./ids";
 import {
   gameTypeLabel,
@@ -825,8 +825,12 @@ export async function setBbjpTrigger(_triggerHand: string) {
 }
 
 /** Increment jackpot-cycle collections and return the new ladder hand. */
-export async function bumpBbjpCollections(amount: number, clubId = DEFAULT_CLUB_ID) {
-  const [row] = await sql<{ cycle_collections: string }>(
+export async function bumpBbjpCollections(
+  amount: number,
+  clubId = DEFAULT_CLUB_ID,
+  run: SqlFn = sql,
+) {
+  const [row] = await run<{ cycle_collections: string }>(
     `update bbjp_settings
      set cycle_collections = coalesce(cycle_collections, 0) + $1,
          updated_at = now()
@@ -836,7 +840,7 @@ export async function bumpBbjpCollections(amount: number, clubId = DEFAULT_CLUB_
   );
   const collections = num(row?.cycle_collections ?? 0);
   const hand = minimumHandFromCollections(collections);
-  await sql(
+  await run(
     `update bbjp_settings set trigger_hand = $1 where club_id = $2`,
     [hand, clubId],
   );
@@ -844,8 +848,11 @@ export async function bumpBbjpCollections(amount: number, clubId = DEFAULT_CLUB_
 }
 
 /** After an approved award: new collections cycle → ladder back toward AAAKK. */
-export async function resetBbjpCollectionsCycle(clubId = DEFAULT_CLUB_ID) {
-  await sql(
+export async function resetBbjpCollectionsCycle(
+  clubId = DEFAULT_CLUB_ID,
+  run: SqlFn = sql,
+) {
+  await run(
     `update bbjp_settings
      set cycle_collections = 0,
          trigger_hand = $1,
